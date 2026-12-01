@@ -86,6 +86,12 @@ end) =
 struct
   include D
 
+  let table_name ?schema name =
+    match schema with
+    | None -> Fmt.str "%S" name
+    | Some schema when schemas -> Fmt.str "%S.%S" schema name
+    | Some schema -> Fmt.str "%S" @@ Fmt.str "%s_%s" schema name
+
   let string_of_type ?(include_nullable = true) t =
     let type_ = string_of_type t in
     if (not include_nullable) || Expression.Column.Type.nullable t then type_
@@ -237,9 +243,12 @@ struct
            (if skip_locked then Some "SKIP LOCKED" else None)
            (option (sp ++ pp_limit))
            limit
-       | Selectable { name; alias } ->
+       | Selectable { schema = None; name; alias } ->
          (const string name ++ const (option (const char ' ' ++ string)) alias)
            f ()
+       | Selectable { schema = Some schema; name; alias } ->
+         pf f "%s AS %s" (table_name ~schema name)
+           (Option.value ~default:name alias)
        | Star -> const string "*" f ()
        | Switch { cases; default } ->
          let pp_case f (cond, value) =

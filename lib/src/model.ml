@@ -132,7 +132,8 @@ struct
         ~decode:(fun v -> Result.return (Meta.map v))
         ~encode:Meta.unmap columns
 
-    let to_ast () = Expression.Selectable { alias = None; name }
+    let to_ast () =
+      Expression.Selectable { schema = Meta.schema; alias = None; name }
     let constraints = Column.constraints @ Meta.constraints Column.columns
 
     module Index_of_columns =
@@ -231,9 +232,10 @@ struct
       | Expression.Column ({ selectable; _ } as pl)
         when Set.mem mapped selectable ->
         (Expression.Column { pl with selectable = f selectable }, mapped)
-      | Selectable { name; alias } ->
+      | Selectable ({ name; alias; _ } as selectable) ->
         let alias = Option.value ~default:name alias in
-        (Selectable { name; alias = Some (f alias) }, Set.add mapped alias)
+        ( Selectable { selectable with alias = Some (f alias) },
+          Set.add mapped alias )
       | ast -> (ast, mapped)
     in
     Traverse.traverse_ast ast ~f (Set.empty (module String)) |> fst

@@ -13,6 +13,11 @@ module type S = sig
       NULLs sort first in ascending order and last in descending order. *)
   val index_nulls_ordering : bool
 
+  (** [table_name ?schema name] is the quoted name of table [name] in [schema].
+
+      Mangling is applied if the dialect has no schemas. *)
+  val table_name : ?schema:string -> string -> string
+
   val string_of_type :
     ?include_nullable:bool -> _ Expression.Column.Type.atomic -> string
 

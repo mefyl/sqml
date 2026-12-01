@@ -559,7 +559,7 @@ end = struct
               let rec forable =
                 let outer (name, _) = (name, false) in
                 function
-                | Expression.Selectable { alias; name } ->
+                | Expression.Selectable { alias; name; _ } ->
                   [ (Option.value ~default:name alias, true) ]
                 | Join { left; right; type_ = Inner; _ } ->
                   forable left @ forable right

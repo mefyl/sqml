@@ -928,6 +928,25 @@ module Test (Engine : Sqml.Engine.S with module Model = ModelS) = struct
       Alcotest.(check ~here:[%here] (list string) "no schema diff" [] diff)
   end
 
+  (** Non-default schemas querying. *)
+  let schema_qualified db =
+    let metadata = Model.metadata in
+    let*! (Many rows) =
+      Engine.query db
+      @@ Model.select ~from:metadata Sqml.Expression.(const Int 1)
+    in
+    let*! rows = Sequence.to_list rows in
+    let () =
+      Alcotest.(check ~here:[%here] (list int) "metadata rows" [ 1 ] rows)
+    in
+    let+! Zero =
+      Engine.query db
+      @@ Model.delete ~from:metadata
+           ~where:Sqml.Expression.(const Bool false)
+           ()
+    in
+    ()
+
   let in' db =
     let q =
       let open Sqml.Expression in
@@ -1199,6 +1218,7 @@ let test_cases ~sqlite ~test_case ~test_case_db =
     (* FIXME: schema introspection is only implemented for PostgreSQL. *)
     test_case_db "schema-diff"
       (skip_on_sqlite Caqti_test.Versioning.schema_diff);
+    test_case "schema-qualified" Caqti_test.schema_qualified;
     test_case "prepared" Caqti_test.prepared;
     test_case "join" Caqti_test.join;
     test_case "composite" Caqti_test.composite;

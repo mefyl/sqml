@@ -258,6 +258,7 @@ type ast =
       where : ast option;
     }
   | Selectable of {
+      schema : string option;
       name : string;
       alias : string option;
     }

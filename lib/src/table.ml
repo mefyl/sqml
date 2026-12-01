@@ -235,11 +235,7 @@ module Schema = struct
   end
 end
 
-let table_name (module Dialect : Dialect.S) ?schema name =
-  match schema with
-  | None -> Fmt.str "%S" name
-  | Some schema when Dialect.schemas -> Fmt.str "%S.%S" schema name
-  | Some schema -> Fmt.str "%S" @@ Fmt.str "%s_%s" schema name
+let table_name (module Dialect : Dialect.S) = Dialect.table_name
 
 module Query = struct
   type t =
