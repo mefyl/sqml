@@ -318,6 +318,16 @@ module type S = sig
     returning:(('from, 'tag) mapper -> ('t, 'tag) Expression.t) ->
     (('from, 'tag) mapper -> 'tag Expression.assignment list) ->
     ('t, one_maybe) Query.t
+
+  (** Queries tracking the version of the model held by a database, in
+      {!metadata}. *)
+  module Versioning : sig
+    (** [current] selects the version of the model held by the database. *)
+    val current : (Semver.t, one_maybe) Query.t
+
+    (** [record] records that the database holds the model at {!version}. *)
+    val record : (unit, zero) Query.t
+  end
 end
 
 type t = (module S)

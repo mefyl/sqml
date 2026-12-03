@@ -953,22 +953,13 @@ module Test (Engine : Sqml.Engine.S with module Model = ModelS) = struct
 
   (** Non-default schemas querying. *)
   let schema_qualified db =
-    let metadata = Model.metadata in
-    let*! (Many rows) =
-      Engine.query db
-      @@ Model.select ~from:metadata Sqml.Expression.(const Int 1)
+    let version =
+      Alcotest.testable Semver.pp (fun l r -> Semver.compare l r = 0)
     in
-    let*! rows = Sequence.to_list rows in
-    let () =
-      Alcotest.(check ~here:[%here] (list int) "metadata rows" [ 1 ] rows)
-    in
-    let+! Zero =
-      Engine.query db
-      @@ Model.delete ~from:metadata
-           ~where:Sqml.Expression.(const Bool false)
-           ()
-    in
-    ()
+    let+! (One_maybe current) = Engine.query db Model.Versioning.current in
+    Alcotest.(
+      check ~here:[%here] (option version) "model version"
+        (Some Model.version) current)
 
   let in' db =
     let q =
@@ -1150,6 +1141,59 @@ end
 module Caqti = Sqml_caqti.Make (Model)
 module Caqti_test = Test (Caqti)
 
+module Migration = struct
+  (** The model, at a later version. *)
+  module Next = Sqml_caqti.Make (struct
+    include Model
+
+    let version = Option.value_exn (Semver.from_parts 0 1 0 [] [])
+  end)
+
+  (** Without auto-migration, connecting to an empty database fails and leaves
+      it empty, until it is migrated explicitly. *)
+  let disabled ~uri _ () =
+    let*! () =
+      Caqti.make ~auto_migrate:false uri >>= function
+      | Result.Ok db ->
+        let* () = Caqti.close db in
+        Alcotest.failf ~here:[%here] "connected to an empty database"
+      | Result.Error _ -> Lwt_result.return ()
+    in
+    let*! () =
+      Caqti.make ~auto_migrate:false uri >>= function
+      | Result.Ok db ->
+        let* () = Caqti.close db in
+        Alcotest.failf ~here:[%here] "the model was created"
+      | Result.Error _ -> Lwt_result.return ()
+    in
+    let*! () = Caqti.migrate uri in
+    let*! db = Caqti.make ~auto_migrate:false uri in
+    let* () = Caqti.close db in
+    Lwt_result.return ()
+
+  (** Connecting to a database holding another version of the model fails,
+      whether auto-migration is enabled or not. *)
+  let mismatch ~uri _ () =
+    let*! () = Caqti.migrate uri in
+    let expect_mismatch ~auto_migrate =
+      Next.make ~auto_migrate uri >>= function
+      | Result.Ok db ->
+        let* () = Next.close db in
+        Alcotest.failf ~here:[%here]
+          "connected despite a version mismatch (auto-migrate: %b)"
+          auto_migrate
+      | Result.Error _ -> Lwt_result.return ()
+    in
+    let*! () = expect_mismatch ~auto_migrate:false in
+    expect_mismatch ~auto_migrate:true
+
+  let test_cases test_case =
+    [
+      test_case "migration-disabled" disabled;
+      test_case "migration-mismatch" mismatch;
+    ]
+end
+
 module Postgresql = struct
   (** Times are instants: reading them back must not depend on the session time
       zone, and an offset on input must be honored. *)
@@ -1287,10 +1331,19 @@ let () =
                test make ()
              in
              Lwt_io.with_temp_file ~prefix:"sqml-test" f
+           and make_uri test _ () =
+             let f (name, channel) =
+               let* () = Lwt_io.close channel in
+               let uri = "sqlite3://" ^ name in
+               test ~uri (fun () -> Caqti.make uri) ()
+             in
+             Lwt_io.with_temp_file ~prefix:"sqml-test" f
            in
            test_cases ~sqlite:true
              ~test_case:(fun name f -> test_case name @@ make f)
-             ~test_case_db:(fun name f -> test_case name @@ make_db f) );
+             ~test_case_db:(fun name f -> test_case name @@ make_db f)
+           @ Migration.test_cases (fun name f -> test_case name @@ make_uri f)
+         );
          ( "Caqti-PostgreSQL",
            let make_db db test switch () =
              let pg_host, pg_host_overridden =
@@ -1353,5 +1406,6 @@ let () =
              test_case_uri ?here name (fun ~uri:_ -> f)
            in
            test_cases ~sqlite:false ~test_case ~test_case_db
-           @ [ test_case_uri "time-zone" Postgresql.time_zone ] );
+           @ [ test_case_uri "time-zone" Postgresql.time_zone ]
+           @ Migration.test_cases (fun name f -> test_case_uri name f) );
        ]

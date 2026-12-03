@@ -669,6 +669,37 @@ struct
   end
 
   let metadata = (module Metadata : Table.S with type tag = tag)
+
+  module Versioning = struct
+    let current =
+      let (Expression.Column.List.[ major; minor; subminor; migrated ]) =
+        Metadata.Column.columns
+      in
+      let version =
+        Expression.(
+          map
+            ~decode:(fun Hlist.[ major; minor; subminor ] ->
+              Semver.from_parts major minor subminor [] []
+              |> Result.of_option
+                   ~error:
+                     (Fmt.str "invalid model version %i.%i.%i" major minor
+                        subminor))
+            ~encode:(fun Semver.{ major; minor; patch; _ } ->
+              Hlist.[ major; minor; patch ])
+            (of_list [ column major; column minor; column subminor ]))
+      in
+      select_one
+        ~from:(module Metadata)
+        ~order_by:Order_by.[ (Expression.column migrated, Table.Ordering.Descending) ]
+        version
+
+    let record =
+      let Semver.{ major; minor; patch; _ } = version in
+      insert
+        ~into:(module Metadata)
+        (Metadata.values
+           Expression.[ const Int major; const Int minor; const Int patch; now ])
+  end
 end
 
 let create (type tag) (module Model : S with type tag = tag) =

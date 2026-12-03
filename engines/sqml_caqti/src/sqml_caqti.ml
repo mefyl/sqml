@@ -84,12 +84,28 @@ module Make (Model : Model.S) : sig
   val current_query : transaction -> current_query option
   val pp_current_query : current_query Fmt.t
 
+  (** [make uri] is an engine connected to the database at [uri].
+
+      If [auto_migrate], {!migrate} is called (the default). Otherwise creation
+      fails unless the model is at [Model.version]. *)
   val make :
     ?max_size:int ->
+    ?auto_migrate:bool ->
     ?post_creation_statements:(Caqti_driver_info.dialect_tag -> string list) ->
     string ->
     (t, [> Engine.error ]) Lwt_result.t
+
+  (** [migrate ?post_creation_statements uri] brings the database at [uri] to
+      [Model.version].
+
+      If the model is missing, it is created and [post_creation_statements] are
+      run. Otherwise it is migrated to [Model.version] if required. *)
+  val migrate :
+    ?post_creation_statements:(Caqti_driver_info.dialect_tag -> string list) ->
+    string ->
+    (unit, [> Engine.error ]) Lwt_result.t
 end = struct
+  module E = struct
   type error =
     [ Caqti_error.t
     | Sqml.Engine.error
@@ -139,13 +155,13 @@ end = struct
 
   let error = Lwt.map ~f:convert_error
 
-  (** [response_sequence driver_info stream] is the {!Sequence.t} containing the
-      many results inside a response [stream].
+    (** [response_sequence driver_info stream] is the {!Sequence.t} containing
+        the many results inside a response [stream].
 
       - PostgreSQL, unless single-row mode is set, hands us a result it has
         already fetched in full, so the sequence may outlive Caqti's callback.
-      - SQLite steps a live statement that Caqti resets as soon as the callback
-        returns, so the rows have to be read before that. *)
+        - SQLite steps a live statement that Caqti resets as soon as the
+          callback returns, so the rows have to be read before that. *)
   let response_sequence driver_info stream =
     match Caqti_driver_info.dialect_tag driver_info with
     | `Sqlite ->
@@ -175,169 +191,6 @@ end = struct
       | [] -> []
     in
     map
-
-  let make ?max_size ?(post_creation_statements = fun _ -> []) uri =
-    let open Caqti_request.Infix in
-    let open struct
-      let create (module C : Caqti_lwt.CONNECTION) =
-        let dialect, found_query =
-          match Caqti_driver_info.dialect_tag C.driver_info with
-          | `Sqlite ->
-            ( Sqml.Dialect.sqlite,
-              (Caqti_type.unit ->! Caqti_type.bool)
-                "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND \
-                 name= 'sqml_metadata'" )
-          | `Pgsql ->
-            ( Sqml.Dialect.postgresql,
-              (Caqti_type.unit ->! Caqti_type.bool)
-                "SELECT EXISTS (SELECT FROM information_schema.tables WHERE \
-                 table_schema = 'sqml' AND table_name = 'metadata')" )
-          | _ -> failwith "dialect not handled"
-        in
-        if not @@ Caqti_driver_info.can_transact C.driver_info then
-          fail "backend does not support transactions"
-        else
-          let initialize () =
-            let*! found = C.find found_query () in
-            let caqti_metadata_type = Caqti_type.(t4 int int int ptime) in
-            if found then
-              let*! current =
-                let+! major, minor, subminor, _ =
-                  let query =
-                    (Caqti_type.unit ->! caqti_metadata_type)
-                      (Fmt.str
-                         "SELECT major, minor, subminor, migrated FROM %s \
-                          ORDER BY %s DESC LIMIT 1"
-                         (Sqml.Table.table_name dialect ~schema:"sqml"
-                            "metadata")
-                         (if
-                            Poly.(
-                              Caqti_driver_info.dialect_tag C.driver_info
-                              = `Sqlite)
-                          then "datetime(migrated)"
-                          else "migrated"))
-                  in
-                  C.find query ()
-                in
-                Schematic.Version.make major minor subminor
-              in
-              let* () =
-                Logs.info (fun m ->
-                    m "load model at version %a" Schematic.Version.pp current)
-              in
-              Lwt_result.return (current, dialect)
-            else
-              Logs.with_info (fun m ->
-                  m "create model at version %s"
-                  @@ Semver.to_string Model.version)
-              @@ fun () ->
-              let*! () =
-                let queries =
-                  let (module Metadata : Table.S with type tag = Model.tag) =
-                    Model.metadata
-                  in
-                  List.map ~f:Sqml.Table.Query.create_schema
-                    (Option.to_list Metadata.Meta.schema)
-                  @ Sqml.Table.Query.create (module Metadata)
-                  @ Sqml.Model.create (module Model)
-                in
-                Logs.with_debug (fun m ->
-                    m "create model:@ %a"
-                      Fmt.(
-                        list
-                          ~sep:(const char ';' ++ sp)
-                          (Sqml.Table.Query.pp dialect))
-                      queries)
-                @@ fun () ->
-                let exec query =
-                  match
-                    Fmt.to_to_string (Sqml.Table.Query.pp dialect) query
-                  with
-                  | "" -> Lwt_result.return ()
-                  | query ->
-                    C.exec
-                      ((Caqti_type.unit ->. Caqti_type.unit)
-                         ~oneshot:true query)
-                      ()
-                in
-                Lwt_list.map_s exec queries |> Lwt.map ~f:Result.all_unit
-              in
-              (* Apply post-creation statements *)
-              let*! () =
-                let post_creation_statements =
-                  post_creation_statements
-                  @@ Caqti_driver_info.dialect_tag C.driver_info
-                in
-                let* () =
-                  Logs.debug (fun m ->
-                      m "run post-creation statements:@ %a"
-                        Fmt.(list ~sep:(const char ';' ++ sp) string)
-                        post_creation_statements)
-                in
-                let exec query =
-                  let query =
-                    (Caqti_type.unit ->. Caqti_type.unit) ~oneshot:true query
-                  in
-                  C.exec query ()
-                in
-                post_creation_statements
-                |> Lwt_list.map_s exec
-                |> Lwt.map ~f:Result.all_unit
-              in
-              let query =
-                (caqti_metadata_type ->. Caqti_type.unit)
-                  (Fmt.str
-                     "INSERT INTO %s (major, minor, subminor, migrated) VALUES \
-                      (?, ?, ?, ?)"
-                     (Sqml.Table.table_name dialect ~schema:"sqml" "metadata"))
-              in
-              let*! () =
-                let Semver.{ major; minor; patch; _ } = Model.version
-                and now = Option.value_exn (Ptime.of_float_s @@ Unix.time ()) in
-                C.exec query (major, minor, patch, now)
-              in
-              Lwt_result.return (Model.version, dialect)
-          in
-          let transaction () =
-            let*! () = C.start () in
-            initialize () >>= function
-            | Result.Ok res ->
-              let+! () = C.commit () in
-              res
-            | Result.Error _ as error ->
-              let* (_ : (unit, _) Result.t) = C.rollback () in
-              Lwt.return error
-          in
-          transaction () >>= function
-          | Result.Ok _ as res -> Lwt.return res
-          | Result.Error e ->
-            let* () =
-              Logs.warn (fun m ->
-                  m "model initialization failed, retrying: %a" Caqti_error.pp e)
-            in
-            transaction ()
-    end in
-    let*! pool =
-      let pool_config = Caqti_pool_config.create ?max_size ()
-      and config =
-        (* Have Caqti make SQLite enforce foreign keys. *)
-        Caqti_connect_config.(set tweaks_version (1, 8) default)
-      in
-      Caqti_lwt_unix.connect_pool ~pool_config ~config (Uri.of_string uri)
-      |> Lwt.return
-      |> error
-    in
-    let*! current_version, dialect =
-      Caqti_lwt_unix.Pool.use create pool |> error
-    in
-    if Schematic.Version.(current_version = Model.version) then
-      Lwt_result.return { dialect; pool }
-    else
-      fail "model version mismatch: code at %s, data at %s"
-        (Semver.to_string Model.version)
-        (Semver.to_string current_version)
-
-  let close { pool; _ } = Caqti_lwt_unix.Pool.drain pool
 
   module Model = Model
 
@@ -383,7 +236,8 @@ end = struct
          | Expression.None -> ()
          | Some e ->
            Fmt.(
-             (sp ++ box ~indent:2 (const string "RETURNING" ++ sp ++ Dialect.pp))
+               (sp
+               ++ box ~indent:2 (const string "RETURNING" ++ sp ++ Dialect.pp))
                f (Expression.to_ast e))
       in
       let pp_delete (type t tag)
@@ -406,9 +260,11 @@ end = struct
              and type Meta.mapped = mapped)
           ({ excluded } : tag Sqml.Model.excluded)
           (on_conflict : (arity, tag) Sqml.Model.on_conflict)
-          (on_conflict_index : (_ Table.Index.unique, tag) Table.Index.t option)
+            (on_conflict_index :
+              (_ Table.Index.unique, tag) Table.Index.t option)
           (returning : (res, tag) Expression.option) value =
-        let unique_columns (index : (_ Table.Index.unique, tag) Table.Index.t) =
+          let unique_columns (index : (_ Table.Index.unique, tag) Table.Index.t)
+              =
           let (Unique { expressions; _ }) = index in
           Table.Index.Expression.List.map
             ~f:
@@ -438,7 +294,9 @@ end = struct
             const string " ON CONFLICT ("
             ++ const (list ~sep:comma string) index
             ++ const string ") DO UPDATE SET "
-            ++ const (list ~sep:comma pp_assignment) (assignments { excluded })
+              ++ const
+                   (list ~sep:comma pp_assignment)
+                   (assignments { excluded })
           | (`Pgsql | `Sqlite | `Other), Update ->
             let f { Column.name; type_; _ } =
               let rec pp_columns : 't. 't Column.Type.t -> string list =
@@ -481,9 +339,7 @@ end = struct
               Expression.Select
                 {
                   for' = None;
-                  from =
-                    Expression.Selectable
-                      { name = Fmt.str "%S" T.Meta.name; alias = None };
+                    from = T.to_ast ();
                   group_by = None;
                   limit = None;
                   skip_locked = false;
@@ -512,7 +368,8 @@ end = struct
                 }
             in
             let rec substitute : type t.
-                t Column.List.t -> Expression.ast list -> Expression.ast list =
+                  t Column.List.t -> Expression.ast list -> Expression.ast list
+                  =
              fun columns values ->
               match (columns, values) with
               | Column.List.(column :: columns), value :: values ->
@@ -528,11 +385,12 @@ end = struct
             Expression.List (substitute T.Meta.columns values)
           | _ -> value
         in
-        (* Explicitely enumerate columns order on insertion, migration that add
-           columns subsequently mess up the column ordering. *)
+          (* Explicitely enumerate columns order on insertion, migration that
+             add columns subsequently mess up the column ordering. *)
         Fmt.(
-          pf f "INSERT INTO %S (%a) VALUES(%a)%a%a" T.Meta.name
-            (list ~sep:comma string)
+            pf f "INSERT INTO %a (%a) VALUES(%a)%a%a"
+              Dialect.(pp ?context:None)
+              (T.to_ast ()) (list ~sep:comma string)
             (Table.Column.List.map
                ~f:
                  {
@@ -546,7 +404,16 @@ end = struct
             value conflict () pp_returning returning)
       and pp_select (type t)
           (Select
-             { for'; from; group_by; limit; order_by; skip_locked; what; where } :
+               {
+                 for';
+                 from;
+                 group_by;
+                 limit;
+                 order_by;
+                 skip_locked;
+                 what;
+                 where;
+               } :
             t Model.Query.select) =
         let pp_for f (for', skip_locked) =
           match dialect with
@@ -643,7 +510,9 @@ end = struct
           (module T : Table.S with type model = Model.tag and type tag = tag)
           (what : tag Expression.assignment list)
           (from :
-            (module Selectable.S with type model = Model.tag and type tag = from)
+              (module Selectable.S
+                 with type model = Model.tag
+                  and type tag = from)
             option) (where : (bool, tag) Expression.t option)
           (returning : (res, tag) Expression.option) =
         let from =
@@ -664,7 +533,8 @@ end = struct
              from
         ++ const
              (option
-                (sp ++ box ~indent:2 (const string "WHERE" ++ sp ++ Dialect.pp)))
+                  (sp
+                  ++ box ~indent:2 (const string "WHERE" ++ sp ++ Dialect.pp)))
              Expression.(Option.map ~f:to_ast where)
         ++ const pp_returning returning)
           f ()
@@ -752,10 +622,14 @@ end = struct
           let+! () = C.exec query () in
           Sqml.Model.Zero
         | Delete_returning { returning; _ } ->
-          let query = (Caqti_type.unit ->* type_of_expr returning) query_str in
+            let query =
+              (Caqti_type.unit ->* type_of_expr returning) query_str
+            in
           collect query
         | Delete_unique { returning; _ } ->
-          let query = (Caqti_type.unit ->? type_of_expr returning) query_str in
+            let query =
+              (Caqti_type.unit ->? type_of_expr returning) query_str
+            in
           let+! res = C.find_opt query () in
           Sqml.Model.One_maybe res
         | Select (Select { what; _ }) ->
@@ -793,10 +667,14 @@ end = struct
           let+! () = C.exec query () in
           Sqml.Model.Zero
         | Update_returning { returning; _ } ->
-          let query = (Caqti_type.unit ->* type_of_expr returning) query_str in
+            let query =
+              (Caqti_type.unit ->* type_of_expr returning) query_str
+            in
           collect query
         | Update_unique { returning; _ } ->
-          let query = (Caqti_type.unit ->? type_of_expr returning) query_str in
+            let query =
+              (Caqti_type.unit ->? type_of_expr returning) query_str
+            in
           let+! res = C.find_opt query () in
           Sqml.Model.One_maybe res
       in
@@ -808,7 +686,8 @@ end = struct
     type 'a t = 'a Fmt.t
   end)
 
-  module Printers_of_types = Sqml.Expression.Type.List.Transduce (Hlist_printers)
+    module Printers_of_types =
+      Sqml.Expression.Type.List.Transduce (Hlist_printers)
 
   let pp_values_of_types (dialect : Dialect.t) types =
     let module Dialect = (val dialect) in
@@ -911,7 +790,8 @@ end = struct
         in
         acquire ~f transaction
       in
-      (Sqml.Model.Zero : (res, arity, [> Sqml.Engine.error ]) Sqml.Model.result)
+        (Sqml.Model.Zero
+          : (res, arity, [> Sqml.Engine.error ]) Sqml.Model.result)
     | One prepared ->
       let+! res =
         let f (module C : Caqti_lwt.CONNECTION) =
@@ -947,6 +827,26 @@ end = struct
     | #Caqti_error.t as error -> `Sqml_engine (Caqti_error.show error)
     | #Sqml.Engine.error as error -> error
 
+    let execute_ddl transaction ?tags statement =
+      let open Caqti_request.Infix in
+      let f (module C : Caqti_lwt.CONNECTION) =
+        let dialect =
+          match Caqti_driver_info.dialect_tag C.driver_info with
+          | `Pgsql -> Dialect.postgresql
+          | `Sqlite -> Dialect.sqlite
+          | _ -> failwith "dialect not handled"
+        in
+        match Fmt.to_to_string (Sqml.Table.Query.pp dialect) statement with
+        | "" -> Lwt_result.return ()
+        | statement ->
+          let* () = Logs.debug (fun m -> m ?tags "execute DDL: %s" statement) in
+          C.exec
+            ((Caqti_type.unit ->. Caqti_type.unit) ~oneshot:true statement)
+            ()
+          |> error
+      in
+      acquire ~f transaction
+
   let connect t ?tags f =
     let* result =
       let f ((module C : Caqti_lwt.CONNECTION) as connection) =
@@ -954,7 +854,8 @@ end = struct
         let*! () = C.start () in
         let connection = Lwt_guarded.make connection in
         let f () =
-          f { connection; current_query = ref None; error = None } >>= function
+            f { connection; current_query = ref None; error = None }
+            >>= function
           | Result.Error _ as error ->
             let* () = Logs.debug @@ fun m -> m ?tags "transaction rollback" in
             let+! () =
@@ -966,13 +867,17 @@ end = struct
           | Result.Ok _ as res ->
             let* () = Logs.debug @@ fun m -> m ?tags "transaction commit" in
             let+! () =
-              Lwt_guarded.acquire ~f:(fun (module C) -> C.commit ()) connection
+                Lwt_guarded.acquire
+                  ~f:(fun (module C) -> C.commit ())
+                  connection
             in
             res
         and catch exn =
           let* () = Logs.debug @@ fun m -> m ?tags "transaction rollback" in
           let*! () =
-            Lwt_guarded.acquire ~f:(fun (module C) -> C.rollback ()) connection
+              Lwt_guarded.acquire
+                ~f:(fun (module C) -> C.rollback ())
+                connection
           in
           raise exn
         in
@@ -1066,7 +971,9 @@ end = struct
     let expr =
       Angstrom.fix (fun expr ->
           let null =
-            let+ () = string_ci "NULL" *> option () (cast_suffix >>| ignore) in
+              let+ () =
+                string_ci "NULL" *> option () (cast_suffix >>| ignore)
+              in
             Expression.Null
           in
           let atom =
@@ -1164,12 +1071,14 @@ end = struct
         data_type =
       let open Let.Syntax2 (Result) in
       let nullable ((Column.Type.Type t : Column.Type.any_atomic) as type_) =
-        if nullable then (Type (Nullable t) : Column.Type.any_atomic) else type_
+          if nullable then (Type (Nullable t) : Column.Type.any_atomic)
+          else type_
       in
       let+ type_ =
         match (data_type, char_length) with
         | "character varying", Some l ->
-          Result.return (Column.Type.Type (Varchar l) : Column.Type.any_atomic)
+            Result.return
+              (Column.Type.Type (Varchar l) : Column.Type.any_atomic)
         | "character varying", None ->
           Result.return (Column.Type.Type Text : Column.Type.any_atomic)
         | _ -> (
@@ -1200,8 +1109,8 @@ end = struct
           let*! columns =
             let query =
               (Caqti_type.(t2 string string)
-              ->* Caqti_type.(t4 (option int) string string (t2 string string))
-              )
+                ->* Caqti_type.(
+                      t4 (option int) string string (t2 string string)))
                 {| SELECT character_maximum_length,
                         column_name,
                         data_type,
@@ -1347,7 +1256,8 @@ ORDER BY constraint_name, src_col.ord;|}
             let fail =
               Result.fail
                 (`Sqml_engine
-                   (Fmt.str "unrecognized index definition for %s: %s" name def))
+                     (Fmt.str "unrecognized index definition for %s: %s" name
+                        def))
             in
             let* def, unique =
               match
@@ -1367,7 +1277,9 @@ ORDER BY constraint_name, src_col.ord;|}
                   |> String.split ~on:'.'
                   |> List.last_exn
                 in
-                let def = String.sub def ~pos:1 ~len:(String.length def - 2) in
+                  let def =
+                    String.sub def ~pos:1 ~len:(String.length def - 2)
+                  in
                 let* expressions =
                   match
                     split_pattern comma def
@@ -1392,7 +1304,8 @@ ORDER BY constraint_name, src_col.ord;|}
                           | None, None -> (c, true)
                         in
                         ( parse_index_expression ~selectable expr,
-                          Sqml.Table.Schema.Index.{ ascending; nulls_first } ))
+                            Sqml.Table.Schema.Index.{ ascending; nulls_first }
+                          ))
                   with
                   | head :: tail -> Result.Ok List_nonempty.(head :: tail)
                   | _ -> fail
@@ -1410,7 +1323,9 @@ ORDER BY constraint_name, src_col.ord;|}
           |> List.filter_map ~f:(function
             | Result.Ok res -> Some res
             | Result.Error (`Sqml_engine error) ->
-              let () = Logs.Sync.warn (fun m -> m "ignoring index: %s" error) in
+                let () =
+                  Logs.Sync.warn (fun m -> m "ignoring index: %s" error)
+                in
               None)
           |> Lwt_result.return
         in
@@ -1425,5 +1340,83 @@ ORDER BY constraint_name, src_col.ord;|}
       in
       Sequence.of_list tables |> Sequence.Seq.map ~f |> Sequence.to_list
     in
-    connect t (fun transaction -> Lwt_guarded.acquire ~f transaction.connection)
+      connect t (fun transaction ->
+          Lwt_guarded.acquire ~f transaction.connection)
+  end
+
+  include E
+
+  let post_creation statements transaction =
+    let open Caqti_request.Infix in
+    let f (module C : Caqti_lwt.CONNECTION) =
+      let statements =
+        statements @@ Caqti_driver_info.dialect_tag C.driver_info
+      in
+      let* () =
+        Logs.debug (fun m ->
+            m "run post-creation statements:@ %a"
+              Fmt.(list ~sep:(const char ';' ++ sp) string)
+              statements)
+      in
+      let exec statement =
+        C.exec
+          ((Caqti_type.unit ->. Caqti_type.unit) ~oneshot:true statement)
+          ()
+      in
+      Lwt_list.map_s exec statements |> Lwt.map ~f:Result.all_unit |> error
+    in
+    acquire ~f transaction
+
+  let migrate_ ?(post_creation_statements = fun _ -> []) t =
+    Sqml.Engine.migrate
+      ~post_creation:(post_creation post_creation_statements)
+      (module E)
+      t
+
+  let open_ ?max_size uri =
+    let*! pool =
+      let pool_config = Caqti_pool_config.create ?max_size ()
+      and config =
+        (* Have Caqti make SQLite enforce foreign keys. *)
+        Caqti_connect_config.(set tweaks_version (1, 8) default)
+      in
+      Caqti_lwt_unix.connect_pool ~pool_config ~config (Uri.of_string uri)
+      |> Lwt.return
+      |> error
+    in
+    let* dialect =
+      let configure_dialect (module C : Caqti_lwt.CONNECTION) =
+        if not @@ Caqti_driver_info.can_transact C.driver_info then
+          fail "backend does not support transactions"
+        else
+          match Caqti_driver_info.dialect_tag C.driver_info with
+          | `Sqlite -> Lwt_result.return Sqml.Dialect.sqlite
+          | `Pgsql -> Lwt_result.return Sqml.Dialect.postgresql
+          | _ -> fail "dialect not handled"
+      in
+      Caqti_lwt_unix.Pool.use configure_dialect pool
+    in
+    match dialect with
+    | Result.Ok dialect -> Lwt_result.return { dialect; pool }
+    | Result.Error e ->
+      let* () = Caqti_lwt_unix.Pool.drain pool in
+      Lwt_result.fail e |> error
+
+  let close { pool; _ } = Caqti_lwt_unix.Pool.drain pool
+
+  let make ?max_size ?(auto_migrate = true) ?post_creation_statements uri =
+    let*! t = open_ ?max_size uri in
+    (if auto_migrate then migrate_ ?post_creation_statements t
+     else Sqml.Engine.check (module E) t)
+    >>= function
+    | Result.Ok () -> Lwt_result.return t
+    | Result.Error e ->
+      let* () = close t in
+      Lwt_result.fail e
+
+  let migrate ?post_creation_statements uri =
+    let*! t = open_ ~max_size:1 uri in
+    let* result = migrate_ ?post_creation_statements t in
+    let* () = close t in
+    Lwt.return result
 end
