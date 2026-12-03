@@ -1,4 +1,5 @@
 module Column = Table.Column
+module Ddl = Ddl
 module Dialect = Dialect
 module Engine = Engine
 

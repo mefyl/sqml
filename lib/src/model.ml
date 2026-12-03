@@ -134,6 +134,7 @@ struct
 
     let to_ast () =
       Expression.Selectable { schema = Meta.schema; alias = None; name }
+
     let constraints = Column.constraints @ Meta.constraints Column.columns
 
     module Index_of_columns =
@@ -672,7 +673,7 @@ struct
 
   module Versioning = struct
     let current =
-      let (Expression.Column.List.[ major; minor; subminor; migrated ]) =
+      let Expression.Column.List.[ major; minor; subminor; migrated ] =
         Metadata.Column.columns
       in
       let version =
@@ -690,7 +691,8 @@ struct
       in
       select_one
         ~from:(module Metadata)
-        ~order_by:Order_by.[ (Expression.column migrated, Table.Ordering.Descending) ]
+        ~order_by:
+          Order_by.[ (Expression.column migrated, Table.Ordering.Descending) ]
         version
 
     let record =
@@ -708,9 +710,9 @@ let create (type tag) (module Model : S with type tag = tag) =
     List.filter_map tables ~f:(fun (module T : Table.S with type tag = tag) ->
         T.Meta.schema)
     |> List.dedup_and_sort ~compare:String.compare
-    |> List.map ~f:Table.Query.create_schema
+    |> List.map ~f:Ddl.create_schema
   in
-  schemas @ List.concat_map ~f:Table.Query.create tables
+  schemas @ List.concat_map ~f:Ddl.create tables
 
 let pp_create (type tag) dialect f (module Model : S with type tag = tag) =
   Fmt.pf f "@[<v>-- SQML model version %s@,%a@]@."
@@ -718,7 +720,7 @@ let pp_create (type tag) dialect f (module Model : S with type tag = tag) =
     Fmt.(list ~sep:cut (string ++ const char ';'))
     (create (module Model)
     |> List.filter_map ~f:(fun query ->
-        match Fmt.to_to_string (Table.Query.pp dialect) query with
+        match Fmt.to_to_string (Ddl.pp dialect) query with
         | "" -> None
         | statement -> Some statement))
 
@@ -735,8 +737,8 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
           Table.Schema.of_table t ))
     |> Map.of_alist_exn (module String)
   and f = function
-    | _, `Left t -> [ Table.Query.Schema.drop t ]
-    | _, `Right t -> [ Table.Query.Schema.create t ]
+    | _, `Left t -> [ Ddl.Schema.drop t ]
+    | _, `Right t -> [ Ddl.Schema.create t ]
     | _, `Unequal (effective, expected) ->
       let columns_diff =
         let effective_columns, expected_columns =
@@ -756,8 +758,8 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
             effective_columns expected_columns
         in
         Seq.map diff ~f:(function
-          | _, `Left c -> Table.Query.Schema.drop_column effective.name c
-          | _, `Right c -> [ Table.Query.Schema.add_column effective.name c ]
+          | _, `Left c -> Ddl.Schema.drop_column effective.name c
+          | _, `Right c -> [ Ddl.Schema.add_column effective.name c ]
           | ( _,
               `Unequal
                 ( Table.Schema.{ name; type_ = l; _ },
@@ -768,20 +770,17 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
                 f (Type l, Type r)
               | ( Expression.Column.Type.Type (Nullable l),
                   Expression.Column.Type.Type r ) ->
-                Table.Query.Schema.alter_column_nullable effective.name name
-                  false
+                Ddl.Schema.alter_column_nullable effective.name name false
                 :: f (Type l, Type r)
               | ( Expression.Column.Type.Type l,
                   Expression.Column.Type.Type (Nullable r) ) ->
-                Table.Query.Schema.alter_column_nullable effective.name name
-                  true
+                Ddl.Schema.alter_column_nullable effective.name name true
                 :: f (Type l, Type r)
               | l, r when Expression.Column.Type.equal_any_atomic l r -> []
               | Type Bigint, Type Serial_big | Type Int, Type Serial ->
                 (* SERIAL is actually INT with a sequence default *)
                 []
-              | _ ->
-                [ Table.Query.Schema.alter_column_type effective.name name l r ]
+              | _ -> [ Ddl.Schema.alter_column_type effective.name name l r ]
             in
             f (l, r))
       and constraints_diff =
@@ -792,9 +791,8 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
         and f = function
           | Either.First (Table.Schema.Constraint.Foreign_key { name; _ })
           | Either.First (Table.Schema.Constraint.Primary_key { name; _ }) ->
-            Table.Query.Schema.drop_constraint effective.name name
-          | Either.Second c ->
-            [ Table.Query.Schema.add_constraint effective.name c ]
+            Ddl.Schema.drop_constraint effective.name name
+          | Either.Second c -> [ Ddl.Schema.add_constraint effective.name c ]
         in
         Set.symmetric_diff effective_constraints expected_constraints
         |> Seq.map ~f
@@ -815,7 +813,7 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
                       String.(constraint_name = name.name)
                     | _ -> false)
                 with
-                | None -> Table.Query.Schema.drop_index name
+                | None -> Ddl.Schema.drop_index name
                 | Some _ ->
                   (* Primary keys underlying indexes are handled by adding the
                      constraint. *)
@@ -828,7 +826,7 @@ let diff (type tag) dialect (module Model : S with type tag = tag) meta =
                   effective.Table.Schema.indexes
               with
               | Some _ -> []
-              | None -> Table.Query.Schema.create_index effective.name index)
+              | None -> Ddl.Schema.create_index effective.name index)
         in
         Seq.of_list [ obsolete_indexes; missing_indexes ]
       in

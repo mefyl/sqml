@@ -45,12 +45,11 @@ module Queries = struct
     in
     let () =
       let queries =
-        Sqml.Table.Query.create (module Model.T1)
-        @ Sqml.Table.Query.create (module Model.T2)
+        Sqml.Ddl.create (module Model.T1) @ Sqml.Ddl.create (module Model.T2)
       in
       Fmt.(
         pf output "@[<v>%a@]"
-          (list ~sep:nop (Sqml.Table.Query.pp Sqml.Dialect.postgresql ++ semi))
+          (list ~sep:nop (Sqml.Ddl.pp Sqml.Dialect.postgresql ++ semi))
           queries)
     and expected =
       {|CREATE TABLE "table1" (
@@ -73,7 +72,7 @@ CREATE TABLE "table2" (
 
   let index_nulls_ordering () =
     let create_index dialect orderings =
-      Sqml.Table.Query.Schema.create_index
+      Sqml.Ddl.Schema.create_index
         { name = "table1"; schema = None }
         {
           Sqml.Table.Schema.Index.expressions =
@@ -84,7 +83,7 @@ CREATE TABLE "table2" (
           name = { name = "nulls"; schema = None };
           unique = false;
         }
-      |> List.map ~f:(Fmt.str "%a" (Sqml.Table.Query.pp dialect))
+      |> List.map ~f:(Fmt.str "%a" (Sqml.Ddl.pp dialect))
     in
     Alcotest.(
       check ~here:[%here] (list string) "PostgreSQL index"
@@ -923,7 +922,7 @@ module Test (Engine : Sqml.Engine.S with module Model = ModelS) = struct
       let+! diff = Sqml.Engine.diff (module Engine) db in
       let dialect = Engine.dialect db in
       let diff =
-        List.map diff ~f:(fun q -> Fmt.str "%a" (Sqml.Table.Query.pp dialect) q)
+        List.map diff ~f:(fun q -> Fmt.str "%a" (Sqml.Ddl.pp dialect) q)
       in
       Alcotest.(check ~here:[%here] (list string) "no schema diff" [] diff)
   end
@@ -958,8 +957,8 @@ module Test (Engine : Sqml.Engine.S with module Model = ModelS) = struct
     in
     let+! (One_maybe current) = Engine.query db Model.Versioning.current in
     Alcotest.(
-      check ~here:[%here] (option version) "model version"
-        (Some Model.version) current)
+      check ~here:[%here] (option version) "model version" (Some Model.version)
+        current)
 
   let in' db =
     let q =
@@ -1180,8 +1179,7 @@ module Migration = struct
       | Result.Ok db ->
         let* () = Next.close db in
         Alcotest.failf ~here:[%here]
-          "connected despite a version mismatch (auto-migrate: %b)"
-          auto_migrate
+          "connected despite a version mismatch (auto-migrate: %b)" auto_migrate
       | Result.Error _ -> Lwt_result.return ()
     in
     let*! () = expect_mismatch ~auto_migrate:false in

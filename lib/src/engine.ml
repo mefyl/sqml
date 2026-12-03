@@ -69,7 +69,7 @@ module type S = sig
   val execute_ddl :
     transaction ->
     ?tags:Logs.Tag.set ->
-    Table.Query.t ->
+    Ddl.t ->
     (unit, [> error ]) Lwt_result.t
 
   val close : t -> unit Lwt.t
@@ -122,9 +122,8 @@ let migrate (type t transaction)
         let (module Metadata : Table.S with type tag = E.Model.tag) =
           E.Model.metadata
         in
-        List.map ~f:Table.Query.create_schema
-          (Option.to_list Metadata.Meta.schema)
-        @ Table.Query.create (module Metadata)
+        List.map ~f:Ddl.create_schema (Option.to_list Metadata.Meta.schema)
+        @ Ddl.create (module Metadata)
         @ Model.create (module E.Model)
       in
       let rec execute = function

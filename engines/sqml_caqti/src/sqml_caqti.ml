@@ -836,7 +836,7 @@ end = struct
           | `Sqlite -> Dialect.sqlite
           | _ -> failwith "dialect not handled"
         in
-        match Fmt.to_to_string (Sqml.Table.Query.pp dialect) statement with
+        match Fmt.to_to_string (Sqml.Ddl.pp dialect) statement with
         | "" -> Lwt_result.return ()
         | statement ->
           let* () = Logs.debug (fun m -> m ?tags "execute DDL: %s" statement) in
