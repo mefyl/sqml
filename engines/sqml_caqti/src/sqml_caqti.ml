@@ -1014,12 +1014,12 @@ end = struct
           let* () =
             Logs.debug @@ fun m -> m ?tags "savepoint rollback: %a" pp_error e
           in
-          let*! () = C.exec savepoint_rollback () |> error in
-          Lwt_result.fail e
+          let+! () = C.exec savepoint_rollback () |> error in
+          Result.Error e
         | Result.Ok res ->
           let* () = Logs.debug @@ fun m -> m ?tags "savepoint commit" in
           let+! () = C.exec savepoint_commit () |> error in
-          res
+          Result.Ok res
       and catch exn =
         let* () =
           Logs.debug @@ fun m -> m ?tags "savepoint rollback: %a" Fmt.exn exn
@@ -1029,7 +1029,9 @@ end = struct
       in
       Lwt.catch f catch
     in
-    acquire ~f transaction
+    acquire ~f transaction >>| function
+    | Result.Ok result -> result
+    | Result.Error _ as error -> error
 
   let atomic_of_pg_name name : Expression.Column.Type.any_atomic option =
     let open Expression.Column.Type in

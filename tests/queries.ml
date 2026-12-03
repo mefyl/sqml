@@ -928,6 +928,29 @@ module Test (Engine : Sqml.Engine.S with module Model = ModelS) = struct
       Alcotest.(check ~here:[%here] (list string) "no schema diff" [] diff)
   end
 
+  (** A failure rolled back to a savepoint leaves the transaction usable. *)
+  let savepoint_rollback db =
+    let insert db =
+      Engine.query db
+      @@ Model.insert ~into:(module Model.T1)
+      @@ Model.T1.const (42, "answer", None)
+    in
+    let*! Zero = insert db in
+    let* result =
+      Engine.with_savepoint ~pp_error:Sqml.Engine.pp_error db insert
+    in
+    let () =
+      match result with
+      | Result.Ok Zero ->
+        Alcotest.fail ~here:[%here] "duplicate insertion succeeded"
+      | Result.Error _ -> ()
+    in
+    let*! (Many rows) =
+      Engine.query db @@ Model.select ~from:(module Model.T1) Model.T1.id
+    in
+    let+! rows = Sequence.to_list rows in
+    Alcotest.(check ~here:[%here] (list int) "rows" [ 42 ] rows)
+
   (** Non-default schemas querying. *)
   let schema_qualified db =
     let metadata = Model.metadata in
@@ -1219,6 +1242,7 @@ let test_cases ~sqlite ~test_case ~test_case_db =
     test_case_db "schema-diff"
       (skip_on_sqlite Caqti_test.Versioning.schema_diff);
     test_case "schema-qualified" Caqti_test.schema_qualified;
+    test_case "savepoint-rollback" Caqti_test.savepoint_rollback;
     test_case "prepared" Caqti_test.prepared;
     test_case "join" Caqti_test.join;
     test_case "composite" Caqti_test.composite;
